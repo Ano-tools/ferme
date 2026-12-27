@@ -84,6 +84,63 @@ export default async (req) => {
     await client.query("UPDATE orders SET total=$1 WHERE id=$2",[Math.round(total*100)/100,ord.id]);await client.query("COMMIT");return json({ok:true,order_id:ord.id,total});
    }catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
   }
+  if(req.method==="GET" && action==="corrections"){
+   const [contributions,lines,audit]=await Promise.all([
+    db.sql`SELECT c.id,c.employee_id,c.product_id,c.quantity,c.note,c.source,c.created_at,e.first_name,e.last_name,p.name product
+      FROM contributions c JOIN employees e ON e.id=c.employee_id JOIN products p ON p.id=c.product_id ORDER BY c.created_at DESC,c.id DESC`,
+    db.sql`SELECT l.id,l.order_id,l.product_id,l.quantity,l.unit_price,l.line_total,o.customer,o.order_date,p.name product
+      FROM order_lines l JOIN orders o ON o.id=l.order_id JOIN products p ON p.id=l.product_id ORDER BY o.id DESC,l.id DESC`,
+    db.sql`SELECT id,entity_type,entity_id,old_quantity,new_quantity,note,changed_at FROM correction_log ORDER BY changed_at DESC LIMIT 100`
+   ]);
+   return json({contributions,lines,audit});
+  }
+  if(req.method==="POST" && action==="edit-contribution"){
+   const b=await req.json(),id=Number(b.id),q=Number(b.quantity);
+   if(!Number.isInteger(id)||id<=0||!(q>0)||!Number.isFinite(q))return json({error:"Identifiant ou quantité invalide."},400);
+   const client=await db.pool.connect();
+   try{
+    await client.query("BEGIN");
+    const {rows:[old]}=await client.query("SELECT * FROM contributions WHERE id=$1 FOR UPDATE",[id]);
+    if(!old)throw new Error("Apport introuvable.");
+    const {rows:[used]}=await client.query("SELECT COALESCE(SUM(quantity),0) qty FROM allocations WHERE employee_id=$1 AND product_id=$2",[old.employee_id,old.product_id]);
+    if(q+0.00001<Number(used.qty))throw new Error(`Impossible : ${used.qty} unité(s) de cet apport sont déjà affectées à des commandes. Corrige d'abord les commandes concernées.`);
+    await client.query("UPDATE contributions SET quantity=$1 WHERE id=$2",[q,id]);
+    await client.query("INSERT INTO correction_log(entity_type,entity_id,old_quantity,new_quantity,note) VALUES('contribution',$1,$2,$3,$4)",[id,old.quantity,q,(b.note||"Correction d'apport").slice(0,500)]);
+    await client.query("COMMIT");return json({ok:true});
+   }catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
+  }
+  if(req.method==="POST" && action==="edit-order-line"){
+   const b=await req.json(),id=Number(b.id),q=Number(b.quantity);
+   if(!Number.isInteger(id)||id<=0||!(q>0)||!Number.isFinite(q))return json({error:"Identifiant ou quantité invalide."},400);
+   const client=await db.pool.connect();
+   try{
+    await client.query("BEGIN");
+    const {rows:[line]}=await client.query("SELECT l.*,o.id order_id FROM order_lines l JOIN orders o ON o.id=l.order_id WHERE l.id=$1 FOR UPDATE OF l,o",[id]);
+    if(!line)throw new Error("Ligne de commande introuvable.");
+    const {rows:holders}=await client.query(`SELECT e.id employee_id,
+      COALESCE(c.qty,0)-COALESCE(a.qty,0) available
+      FROM employees e
+      LEFT JOIN (SELECT employee_id,SUM(quantity) qty FROM contributions WHERE product_id=$1 GROUP BY employee_id)c ON c.employee_id=e.id
+      LEFT JOIN (SELECT employee_id,SUM(quantity) qty FROM allocations WHERE product_id=$1 AND order_line_id<>$2 GROUP BY employee_id)a ON a.employee_id=e.id
+      WHERE e.active=TRUE AND COALESCE(c.qty,0)-COALESCE(a.qty,0)>0 ORDER BY e.id FOR UPDATE OF e`,[line.product_id,id]);
+    const sum=holders.reduce((v,x)=>v+Number(x.available),0);
+    if(sum+0.00001<q)throw new Error(`Stock insuffisant : ${sum} disponible(s), ${q} demandé(s). La commande n'a pas été modifiée.`);
+    const oldQty=Number(line.quantity);
+    await client.query("DELETE FROM allocations WHERE order_line_id=$1",[id]);
+    let left=q;const takes=holders.map((h,i)=>{const v=i===holders.length-1?left:Math.min(left,Math.round(q*Number(h.available)/sum*100)/100);left=Math.round((left-v)*100)/100;return {employee_id:h.employee_id,quantity:v};}).filter(x=>x.quantity>0);
+    if(left>0){if(!takes.length)throw new Error("Répartition du stock impossible.");takes[takes.length-1].quantity=Math.round((takes[takes.length-1].quantity+left)*100)/100;}
+    const lineTotal=Math.round(q*Number(line.unit_price)*100)/100;
+    await client.query("UPDATE order_lines SET quantity=$1,line_total=$2 WHERE id=$3",[q,lineTotal,id]);
+    let distributed=0;
+    for(let i=0;i<takes.length;i++){
+      const t=takes[i],share=i===takes.length-1?Math.round((lineTotal-distributed)*100)/100:Math.round((lineTotal/takes.length)*100)/100;distributed+=share;
+      await client.query("INSERT INTO allocations(order_line_id,employee_id,product_id,quantity,revenue_share) VALUES($1,$2,$3,$4,$5)",[id,t.employee_id,line.product_id,t.quantity,share]);
+    }
+    await client.query("UPDATE orders SET total=(SELECT COALESCE(SUM(line_total),0) FROM order_lines WHERE order_id=$1) WHERE id=$1",[line.order_id]);
+    await client.query("INSERT INTO correction_log(entity_type,entity_id,old_quantity,new_quantity,note) VALUES('order_line',$1,$2,$3,$4)",[id,oldQty,q,(b.note||"Correction de commande").slice(0,500)]);
+    await client.query("COMMIT");return json({ok:true,line_total:lineTotal});
+   }catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
+  }
   if(req.method==="GET" && action==="history"){
    const rows=await db.sql`SELECT o.id order_id,o.customer,o.order_date,o.total,p.name product,a.quantity,e.first_name,e.last_name,a.revenue_share
     FROM orders o JOIN order_lines l ON l.order_id=o.id JOIN products p ON p.id=l.product_id

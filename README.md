@@ -17,7 +17,8 @@ Application statique + Netlify Functions + Netlify Database (PostgreSQL).
    - `SESSION_SECRET` : secret aléatoire long (32 octets minimum).
    Définissez-les avec le scope Functions. Ne mettez jamais ces valeurs dans le code.
 6. Lancez `npx netlify dev` pour tester localement. Netlify démarre une base locale de développement.
-7. Poussez le dossier dans Git et déployez sur Netlify. Netlify provisionne la base et applique les migrations.
+7. Poussez le dossier dans Git et déployez sur Netlify. La nouvelle migration `20261227000200_correction_log.sql` ajoute uniquement le journal des corrections ; elle ne supprime ni ne réinitialise les tables existantes.
+8. Après le déploiement, connectez-vous comme administrateur et ouvrez l’onglet « Corrections ».
 
 ## Fonctions
 - Connexion administrateur (cookie HttpOnly, Secure, SameSite=Strict, expiration 8 h).
@@ -29,6 +30,9 @@ Application statique + Netlify Functions + Netlify Database (PostgreSQL).
 - Déduction au prorata des stocks disponibles de chaque fermier.
 - Chiffre d'affaires de chaque ligne réparti à parts égales entre les fermiers dont le stock a été consommé.
 - Historique des consommations et des parts de CA.
+- Rubrique Corrections réservée à l’administrateur : modification des quantités d’apports et des lignes de commandes.
+- Recalcul transactionnel des stocks, allocations, parts de chiffre d’affaires et totaux de commande après correction.
+- Journal des corrections (ancienne valeur, nouvelle valeur, date et motif).
 
 ## CSV
 Fichier UTF-8 séparé par `;`, en-tête : `employe;produit;quantite`.
