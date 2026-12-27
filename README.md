@@ -44,3 +44,14 @@ Les noms doivent correspondre aux fiches et au catalogue.
 - Le cookie est signé côté serveur et n'est pas accessible au JavaScript.
 - Pour une vraie mise en production, prévoir une fonction d'export/sauvegarde et une procédure de rotation des secrets.
 - Les deploy previews Netlify Database ont leur propre branche isolée ; elles ne modifient pas la base production.
+
+
+## Version avec comptes encodeurs (2026-12-27)
+
+- Connexion administrateur : identifiant `admin` (ou champ identifiant vide) et variable `ADMIN_PASSWORD`.
+- Comptes encodeurs créés depuis le menu **Utilisateurs** de l'administrateur. Mot de passe minimum 8 caractères.
+- Les encodeurs peuvent consulter le tableau de bord et les stocks, enregistrer/importer des apports, et corriger uniquement les apports qu'ils ont eux-mêmes créés. Ils ne peuvent ni gérer les fermiers, ni passer des commandes, ni consulter l'historique des ventes ou les tarifs.
+- Les droits sont vérifiés dans la fonction serveur, pas seulement dans l'interface.
+
+### ATTENTION : remise à zéro
+La migration `20261227000400_reset_and_users.sql` vide volontairement les données métier (apports, stocks, commandes, allocations, journal de correction, fermiers, produits et anciens comptes encodeurs), réinitialise les identifiants, puis recrée les 10 fermiers et les 15 produits initiaux. Elle ne modifie pas les variables d'environnement. Elle est destinée à cette installation neuve et ne doit pas être rejouée sur une base contenant des données à conserver.

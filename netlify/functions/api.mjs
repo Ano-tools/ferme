@@ -1,19 +1,19 @@
 import { getDatabase } from "@netlify/database";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual, scryptSync, randomBytes } from "node:crypto";
 const db = getDatabase();
 const secret = () => process.env.SESSION_SECRET || "";
 const pass = () => process.env.ADMIN_PASSWORD || "";
-const cookieName = "grapeseed_admin";
+const cookieName = "grapeseed_session";
 const enc = (s) => Buffer.from(s).toString("base64url");
 const sign = (s) => createHmac("sha256", secret()).update(s).digest("base64url");
-function token() { const payload=enc(JSON.stringify({exp:Date.now()+8*60*60*1000})); return payload+"."+sign(payload); }
-function valid(req) {
-  if(!secret() || !pass()) return false;
+function token(user) { const payload=enc(JSON.stringify({...user,exp:Date.now()+8*60*60*1000})); return payload+"."+sign(payload); }
+function session(req) {
+  if(!secret()) return null;
   const raw=(req.headers.get("cookie")||"").split(";").map(x=>x.trim()).find(x=>x.startsWith(cookieName+"="))?.slice(cookieName.length+1);
-  if(!raw) return false;
-  const [p,s]=raw.split("."); if(!p||!s) return false;
-  const expected=sign(p); if(s.length!==expected.length || !timingSafeEqual(Buffer.from(s),Buffer.from(expected))) return false;
-  try { return JSON.parse(Buffer.from(p,"base64url").toString()).exp>Date.now(); } catch { return false; }
+  if(!raw) return null;
+  const [p,s]=raw.split("."); if(!p||!s) return null;
+  const expected=sign(p); if(s.length!==expected.length || !timingSafeEqual(Buffer.from(s),Buffer.from(expected))) return null;
+  try { const data=JSON.parse(Buffer.from(p,"base64url").toString()); return data.exp>Date.now()?data:null; } catch { return null; }
 }
 const json=(data,status=200,headers={})=>Response.json(data,{status,headers});
 // Répartition entière par méthode des plus forts restes : somme exacte, aucun décimal.
@@ -44,21 +44,42 @@ export default async (req) => {
  const url=new URL(req.url), action=url.searchParams.get("action")||"";
  if(req.method==="POST" && action==="login"){
   const body=await req.json(); if(!pass()||!secret())return json({error:"ADMIN_PASSWORD et SESSION_SECRET doivent être configurés."},500);
-  if(body.password!==pass())return json({error:"Mot de passe incorrect."},401);
-  return json({ok:true},200,{"Set-Cookie":cookie(token(),28800)});
+  if(body.username==="admin" || !body.username){
+   if(body.password!==pass())return json({error:"Identifiants incorrects."},401);
+   return json({ok:true,user:{role:"admin",username:"admin"}},200,{"Set-Cookie":cookie(token({role:"admin",username:"admin"}),28800)});
+  }
+  const rows=await db.sql`SELECT * FROM app_users WHERE LOWER(username)=LOWER(${body.username}) AND active=TRUE`;
+  const user=rows[0]; if(!user)return json({error:"Identifiants incorrects."},401);
+  const [salt,hash]=user.password_hash.split(":"); const actual=scryptSync(String(body.password||""),salt,64).toString("hex");
+  if(actual!==hash)return json({error:"Identifiants incorrects."},401);
+  return json({ok:true,user:{role:"encoder",id:user.id,username:user.username}},200,{"Set-Cookie":cookie(token({role:"encoder",id:user.id,username:user.username}),28800)});
  }
  if(action==="logout")return json({ok:true},200,{"Set-Cookie":cookie("",0)});
- if(!valid(req))return json({error:"Authentification requise."},401);
+ const current=session(req); if(!current)return json({error:"Authentification requise."},401);
+ const isAdmin=current.role==="admin";
+ if(!isAdmin){const active=await db.sql`SELECT id FROM app_users WHERE id=${current.id} AND active=TRUE`;if(!active.length)return json({error:"Compte désactivé."},401);}
+ if(!isAdmin && !["dashboard","contribution","import","corrections","edit-contribution"].includes(action))return json({error:"Droits insuffisants."},403);
  try {
+  if(isAdmin && req.method==="GET" && action==="users"){
+   const users=await db.sql`SELECT id,username,active,created_at FROM app_users ORDER BY username`; return json(users);
+  }
+  if(isAdmin && req.method==="POST" && action==="user"){
+   const b=await req.json(),username=String(b.username||"").trim();
+   if(!/^[a-zA-Z0-9._-]{3,32}$/.test(username))return json({error:"Identifiant : 3 à 32 caractères (lettres, chiffres, point, tiret)."},400);
+   if(b.id){ if(b.password){const salt=randomBytes(16).toString("hex"),hash=scryptSync(String(b.password),salt,64).toString("hex"); await db.sql`UPDATE app_users SET username=${username},password_hash=${salt+":"+hash},active=${b.active!==false} WHERE id=${b.id}`;}else await db.sql`UPDATE app_users SET username=${username},active=${b.active!==false} WHERE id=${b.id}`; }
+   else {if(String(b.password||"").length<8)return json({error:"Le mot de passe doit contenir au moins 8 caractères."},400);const salt=randomBytes(16).toString("hex"),hash=scryptSync(String(b.password),salt,64).toString("hex");await db.sql`INSERT INTO app_users(username,password_hash) VALUES(${username},${salt+":"+hash})`;}
+   return json({ok:true});
+  }
+  if(isAdmin && req.method==="POST" && action==="delete-user") {const b=await req.json();await db.sql`UPDATE app_users SET active=FALSE WHERE id=${b.id}`;return json({ok:true});}
   if(req.method==="GET" && action==="dashboard"){
    const [employees,products,stocks,orders,history]=await Promise.all([
     db.sql`SELECT * FROM employees ORDER BY id`,
     db.sql`SELECT * FROM products WHERE active=TRUE ORDER BY id`,
     stockRows(),
-    db.sql`SELECT COALESCE(SUM(total),0) revenue,COUNT(*) order_count FROM orders`,
+    (isAdmin?db.sql`SELECT COALESCE(SUM(total),0) revenue,COUNT(*) order_count FROM orders`:Promise.resolve([{revenue:0,order_count:0}])),
     db.sql`SELECT COALESCE(SUM(quantity),0) units FROM (SELECT quantity FROM contributions UNION ALL SELECT -quantity FROM allocations) x`
    ]);
-   return json({employees,products,stocks,orders:orders[0],units:Number(history[0]?.units||0)});
+   return json({employees,products,stocks,orders:orders[0],units:Number(history[0]?.units||0),user:{role:current.role,username:current.username}});
   }
   if(req.method==="POST" && action==="employee"){
    const b=await req.json(); if(!b.first_name?.trim())return json({error:"Prénom obligatoire."},400);
@@ -68,7 +89,7 @@ export default async (req) => {
   }
   if(req.method==="POST" && action==="contribution"){
    const b=await req.json(),q=Number(b.quantity); if(!Number.isSafeInteger(q)||q<=0)return json({error:"La quantité doit être un entier positif."},400);
-   const rows=await db.sql`INSERT INTO contributions(employee_id,product_id,quantity,note,source) VALUES(${b.employee_id},${b.product_id},${q},${b.note||null},'manual') RETURNING *`;return json(rows[0],201);
+   const rows=await db.sql`INSERT INTO contributions(employee_id,product_id,quantity,note,source,created_by) VALUES(${b.employee_id},${b.product_id},${q},${b.note||null},'manual',${isAdmin?null:current.id}) RETURNING *`;return json(rows[0],201);
   }
   if(req.method==="POST" && action==="order"){
    const b=await req.json();if(!b.customer?.trim()||!Array.isArray(b.lines)||!b.lines.length)return json({error:"Client et lignes de commande requis."},400);
@@ -95,11 +116,9 @@ export default async (req) => {
   }
   if(req.method==="GET" && action==="corrections"){
    const [contributions,lines,audit]=await Promise.all([
-    db.sql`SELECT c.id,c.employee_id,c.product_id,c.quantity,c.note,c.source,c.created_at,e.first_name,e.last_name,p.name product
-      FROM contributions c JOIN employees e ON e.id=c.employee_id JOIN products p ON p.id=c.product_id ORDER BY c.created_at DESC,c.id DESC`,
-    db.sql`SELECT l.id,l.order_id,l.product_id,l.quantity,l.unit_price,l.line_total,o.customer,o.order_date,p.name product
-      FROM order_lines l JOIN orders o ON o.id=l.order_id JOIN products p ON p.id=l.product_id ORDER BY o.id DESC,l.id DESC`,
-    db.sql`SELECT id,entity_type,entity_id,old_quantity,new_quantity,note,changed_at FROM correction_log ORDER BY changed_at DESC LIMIT 100`
+    (isAdmin?db.sql`SELECT c.id,c.employee_id,c.product_id,c.quantity,c.note,c.source,c.created_at,e.first_name,e.last_name,p.name product FROM contributions c JOIN employees e ON e.id=c.employee_id JOIN products p ON p.id=c.product_id ORDER BY c.created_at DESC,c.id DESC`:db.sql`SELECT c.id,c.employee_id,c.product_id,c.quantity,c.note,c.source,c.created_at,e.first_name,e.last_name,p.name product FROM contributions c JOIN employees e ON e.id=c.employee_id JOIN products p ON p.id=c.product_id WHERE c.created_by=${current.id} ORDER BY c.created_at DESC,c.id DESC`),
+    (isAdmin?db.sql`SELECT l.id,l.order_id,l.product_id,l.quantity,l.unit_price,l.line_total,o.customer,o.order_date,p.name product FROM order_lines l JOIN orders o ON o.id=l.order_id JOIN products p ON p.id=l.product_id ORDER BY o.id DESC,l.id DESC`:Promise.resolve([])),
+    (isAdmin?db.sql`SELECT id,entity_type,entity_id,old_quantity,new_quantity,note,changed_at FROM correction_log ORDER BY changed_at DESC LIMIT 100`:Promise.resolve([]))
    ]);
    return json({contributions,lines,audit});
   }
@@ -111,6 +130,7 @@ export default async (req) => {
     await client.query("BEGIN");
     const {rows:[old]}=await client.query("SELECT * FROM contributions WHERE id=$1 FOR UPDATE",[id]);
     if(!old)throw new Error("Apport introuvable.");
+    if(!isAdmin && Number(old.created_by)!==Number(current.id))throw new Error("Tu peux uniquement corriger tes propres apports.");
     const {rows:[used]}=await client.query("SELECT COALESCE(SUM(quantity),0) qty FROM allocations WHERE employee_id=$1 AND product_id=$2",[old.employee_id,old.product_id]);
     if(q<Number(used.qty))throw new Error(`Impossible : ${used.qty} unité(s) de cet apport sont déjà affectées à des commandes. Corrige d'abord les commandes concernées.`);
     await client.query("UPDATE contributions SET quantity=$1 WHERE id=$2",[q,id]);
@@ -146,6 +166,7 @@ export default async (req) => {
    }catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
   }
   if(req.method==="GET" && action==="history"){
+   if(!isAdmin)return json({error:"Droits insuffisants."},403);
    const rows=await db.sql`SELECT o.id order_id,o.customer,o.order_date,o.total,p.name product,SUM(a.quantity)::bigint quantity,e.first_name,e.last_name,SUM(a.revenue_share)::bigint revenue_share
     FROM orders o JOIN order_lines l ON l.order_id=o.id JOIN products p ON p.id=l.product_id
     JOIN allocations a ON a.order_line_id=l.id JOIN employees e ON e.id=a.employee_id GROUP BY o.id,o.customer,o.order_date,o.total,p.name,e.id,e.first_name,e.last_name ORDER BY o.id DESC,p.name,e.id`;
@@ -162,7 +183,7 @@ export default async (req) => {
    const products=await db.sql`SELECT id,LOWER(name) name FROM products`;
    const em=new Map(employees.map(x=>[x.name,Number(x.id)])),pr=new Map(products.map(x=>[x.name,Number(x.id)]));
    const client=await db.pool.connect();let count=0;
-   try{await client.query("BEGIN");for(const r of b.rows){const eid=em.get(String(r.employee||"").trim().toLowerCase()),pid=pr.get(String(r.product||"").trim().toLowerCase()),q=Number(r.quantity);if(!eid||!pid||!Number.isSafeInteger(q)||q<=0)throw new Error("Ligne CSV invalide : employé, produit et quantité entière positive requis.");await client.query("INSERT INTO contributions(employee_id,product_id,quantity,note,source) VALUES($1,$2,$3,'Import CSV','csv')",[eid,pid,q]);count++;}await client.query("COMMIT");return json({ok:true,count});}catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
+   try{await client.query("BEGIN");for(const r of b.rows){const eid=em.get(String(r.employee||"").trim().toLowerCase()),pid=pr.get(String(r.product||"").trim().toLowerCase()),q=Number(r.quantity);if(!eid||!pid||!Number.isSafeInteger(q)||q<=0)throw new Error("Ligne CSV invalide : employé, produit et quantité entière positive requis.");await client.query("INSERT INTO contributions(employee_id,product_id,quantity,note,source,created_by) VALUES($1,$2,$3,'Import CSV','csv',$4)",[eid,pid,q,isAdmin?null:current.id]);count++;}await client.query("COMMIT");return json({ok:true,count});}catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
   }
   return json({error:"Action inconnue."},404);
  }catch(e){return json({error:e.message||"Erreur serveur."},400);}
