@@ -28,7 +28,6 @@ function allocateIntegers(total, holders) {
  for(let i=0;i<remaining;i++)parts[i].quantity++;
  return parts.filter(h=>h.quantity>0).sort((a,b)=>Number(a.employee_id)-Number(b.employee_id));
 }
-function splitInteger(total,count){const base=Math.floor(total/count),extra=total%count;return Array.from({length:count},(_,i)=>base+(i<extra?1:0));}
 const cookie=(value,maxAge)=>`${cookieName}=${value}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
 async function stockRows(){
  return await db.sql`SELECT e.id employee_id,e.first_name,e.last_name,p.id product_id,p.name product,
@@ -108,8 +107,7 @@ export default async (req) => {
      const takes=allocateIntegers(qty,holders);
      const unit=Math.round(Number(prod.unit_price)),lineTotal=qty*unit;total+=lineTotal;
      const {rows:[ol]}=await client.query("INSERT INTO order_lines(order_id,product_id,quantity,unit_price,line_total) VALUES($1,$2,$3,$4,$5) RETURNING id",[ord.id,pid,qty,unit,lineTotal]);
-     const shares=splitInteger(lineTotal,takes.length);
-     for(let i=0;i<takes.length;i++){const t=takes[i];await client.query("INSERT INTO allocations(order_line_id,employee_id,product_id,quantity,revenue_share) VALUES($1,$2,$3,$4,$5)",[ol.id,t.employee_id,pid,t.quantity,shares[i]]);}
+     for(const t of takes){const share=t.quantity*unit;await client.query("INSERT INTO allocations(order_line_id,employee_id,product_id,quantity,revenue_share) VALUES($1,$2,$3,$4,$5)",[ol.id,t.employee_id,pid,t.quantity,share]);}
     }
     await client.query("UPDATE orders SET total=$1 WHERE id=$2",[total,ord.id]);await client.query("COMMIT");return json({ok:true,order_id:ord.id,total});
    }catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
@@ -158,8 +156,8 @@ export default async (req) => {
     const takes=allocateIntegers(q,holders);
     const lineTotal=q*Math.round(Number(line.unit_price));
     await client.query("UPDATE order_lines SET quantity=$1,line_total=$2 WHERE id=$3",[q,lineTotal,id]);
-    const shares=splitInteger(lineTotal,takes.length);
-    for(let i=0;i<takes.length;i++){const t=takes[i];await client.query("INSERT INTO allocations(order_line_id,employee_id,product_id,quantity,revenue_share) VALUES($1,$2,$3,$4,$5)",[id,t.employee_id,line.product_id,t.quantity,shares[i]]);}
+    const unit=Math.round(Number(line.unit_price));
+    for(const t of takes){const share=t.quantity*unit;await client.query("INSERT INTO allocations(order_line_id,employee_id,product_id,quantity,revenue_share) VALUES($1,$2,$3,$4,$5)",[id,t.employee_id,line.product_id,t.quantity,share]);}
     await client.query("UPDATE orders SET total=(SELECT COALESCE(SUM(line_total),0) FROM order_lines WHERE order_id=$1) WHERE id=$1",[line.order_id]);
     await client.query("INSERT INTO correction_log(entity_type,entity_id,old_quantity,new_quantity,note) VALUES('order_line',$1,$2,$3,$4)",[id,oldQty,q,(b.note||"Correction de commande").slice(0,500)]);
     await client.query("COMMIT");return json({ok:true,line_total:lineTotal});
