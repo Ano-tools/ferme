@@ -43,6 +43,34 @@ $("#app").onclick=async e=>{if(e.target.dataset.disableUser){await api("delete-u
 $("#app").onchange=async e=>{if(e.target.closest("#contrib")&&(e.target.name==="employee_id"||e.target.name==="product_id")){const f=e.target.closest("#contrib");rememberContribution(f.elements.employee_id.value,f.elements.product_id.value);}if(e.target.id==="csv"&&e.target.files[0]){try{const text=await e.target.files[0].text(),rows=text.split(/\r?\n/).filter(Boolean).slice(1).map(l=>{const [employee,product,quantity]=l.split(";");return {employee,product,quantity:Number(String(quantity).replace(",","."))}});const r=await api("import","POST",{rows});say(`${r.count} apport(s) importé(s).`);await refresh()}catch(x){say(x.message,true)}}};
 async function loadCorrections(){try{const result=await api("corrections"),rows=result.contributions.map(x=>({type:"contribution",id:x.id,quantity:Math.round(Number(x.quantity)),description:`Apport #${x.id} — ${x.first_name} ${x.last_name} · ${x.product} · ${x.source}`,date:x.created_at})).concat(result.lines.map(x=>({type:"order_line",id:x.id,quantity:Math.round(Number(x.quantity)),description:`Commande #${x.order_id} — ${x.customer} · ${x.product} · ${money(x.line_total)}`,date:x.order_date})));const block=(title,items)=>`<h3>${title}</h3>${items.length?`<div class="scroll"><table><tr><th>Enregistrement</th><th>Quantité actuelle</th><th>Nouvelle quantité</th><th>Motif (facultatif)</th><th></th></tr>${items.map(x=>`<tr><td>${esc(x.description)}<div class="muted">${esc(String(x.date||""))}</div></td><td>${Number(x.quantity)}</td><td><form class="correctionForm grid" data-type="${x.type}" data-id="${x.id}" style="min-width:340px"><input name="quantity" type="number" min="1" step="1" value="${Math.round(Number(x.quantity))}" required><input name="note" placeholder="Motif de correction"><button class="btn">Corriger</button></form></td><td colspan="0"></td><td></td></tr>`).join("")}</table></div>`:"<p class=muted>Aucun enregistrement.</p>"}`;$("#correctionRows").innerHTML=block("Apports des fermiers",rows.filter(x=>x.type==="contribution"))+block("Lignes de commandes",rows.filter(x=>x.type==="order_line"))+`<h3>Journal des corrections (100 dernières)</h3>${result.audit.length?`<div class="scroll"><table><tr><th>Date</th><th>Type</th><th>Enregistrement</th><th>Avant</th><th>Après</th><th>Motif</th></tr>${result.audit.map(a=>`<tr><td>${esc(new Date(a.changed_at).toLocaleString("fr-BE"))}</td><td>${a.entity_type==="contribution"?"Apport":"Commande"}</td><td>#${a.entity_id}</td><td>${Number(a.old_quantity)}</td><td>${Number(a.new_quantity)}</td><td>${esc(a.note||"")}</td></tr>`).join("")}</table></div>`:"<p class=muted>Aucune correction enregistrée.</p>"}`;}catch(e){$("#correctionRows").textContent=e.message;say(e.message,true)}}
 async function loadUsers(){try{const users=await api("users");$("#userRows").innerHTML=users.length?`<div class="scroll"><table><tr><th>Identifiant</th><th>Statut</th><th></th></tr>${users.map(u=>`<tr><td>${esc(u.username)}</td><td>${u.active?"Actif":"Désactivé"}</td><td><button class="btn" data-disable-user="${u.id}">Désactiver</button></td></tr>`).join("")}</table></div>`:"Aucun compte.";}catch(e){say(e.message,true)}}
-async function loadHistory(){try{const rows=await api("history");$("#historyRows").innerHTML=rows.length?`<div class="scroll"><table><tr><th>Commande</th><th>Client</th><th>Date</th><th>Produit</th><th>Fermier</th><th>Stock utilisé</th><th>Part CA</th></tr>${rows.map(r=>`<tr><td>#${r.order_id}</td><td>${esc(r.customer)}</td><td>${esc(r.order_date)}</td><td>${esc(r.product)}</td><td>${esc(r.first_name+" "+r.last_name)}</td><td>${r.quantity}</td><td>${money(r.revenue_share)}</td></tr>`).join("")}</table></div>`:"Aucune commande."; }catch(e){say(e.message,true)}}
+async function loadHistory(){
+ try{
+  const result=await api("history");
+  const orders=result.orders||[],employees=result.employees||[],allocations=result.allocations||[];
+  if(!orders.length){$("#historyRows").innerHTML="Aucune commande.";return;}
+  const byOrder=new Map();
+  for(const order of orders){
+   const entry={...order,products:new Map(),farmers:new Map()};
+   for(const e of employees)entry.farmers.set(String(e.employee_id),{id:e.employee_id,name:`${e.first_name} ${e.last_name}`,cells:new Map(),total:0});
+   byOrder.set(String(order.order_id),entry);
+  }
+  for(const a of allocations){
+   const order=byOrder.get(String(a.order_id));if(!order)continue;
+   const pid=String(a.product_id);
+   if(!order.products.has(pid))order.products.set(pid,{id:a.product_id,name:a.product,unit_price:Number(a.unit_price),quantity:0,revenue:0});
+   const product=order.products.get(pid);product.quantity+=Number(a.quantity);product.revenue+=Number(a.revenue_share);
+   const eid=String(a.employee_id);
+   if(!order.farmers.has(eid))order.farmers.set(eid,{id:a.employee_id,name:`${a.first_name} ${a.last_name}`,cells:new Map(),total:0});
+   const farmer=order.farmers.get(eid);farmer.cells.set(pid,(farmer.cells.get(pid)||0)+Number(a.quantity));farmer.total+=Number(a.revenue_share);
+  }
+  $("#historyRows").innerHTML=orders.map(raw=>{
+   const o=byOrder.get(String(raw.order_id)),products=[...o.products.values()],farmers=[...o.farmers.values()].sort((a,b)=>a.id-b.id);
+   const headers=products.map(p=>`<th>${esc(p.name)}<div style="font-weight:normal;font-size:12px">${money(p.unit_price)}/unité</div></th>`).join("");
+   const rows=farmers.map(f=>`<tr><td>${esc(f.name)}</td>${products.map(p=>`<td style="text-align:center">${f.cells.get(String(p.id))||"—"}</td>`).join("")}<td style="text-align:right;font-weight:bold">${money(f.total)}</td></tr>`).join("");
+   const totals=products.map(p=>`<td style="text-align:center;font-weight:bold">${p.quantity}</td>`).join("");
+   return `<div class="card order-summary" style="margin-bottom:22px"><h2>Commande #${o.order_id} — ${esc(o.customer)}</h2><div class="inside"><div class="muted" style="margin-bottom:12px">Date : ${esc(o.order_date)} · Chiffre d'affaires : <strong>${money(o.total)}</strong></div><div class="scroll"><table><thead><tr><th style="min-width:170px">Fermier</th>${headers}<th style="min-width:125px;text-align:right">TOTAL CA FERMIER</th></tr></thead><tbody>${rows}<tr style="font-weight:bold"><td>Total vendu</td>${totals}<td style="text-align:right">${money(o.total)}</td></tr></tbody></table></div></div></div>`;
+  }).join("");
+ }catch(e){say(e.message,true)}
+}
 (async()=>{try{await refresh()}catch(e){if(e.message.includes("Authentification")){$("#login").classList.remove("hidden")}else say(e.message,true)}})();
 </script></body></html>

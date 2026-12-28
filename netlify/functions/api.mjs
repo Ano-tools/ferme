@@ -165,10 +165,18 @@ export default async (req) => {
   }
   if(req.method==="GET" && action==="history"){
    if(!isAdmin)return json({error:"Droits insuffisants."},403);
-   const rows=await db.sql`SELECT o.id order_id,o.customer,o.order_date,o.total,p.name product,SUM(a.quantity)::bigint quantity,e.first_name,e.last_name,SUM(a.revenue_share)::bigint revenue_share
-    FROM orders o JOIN order_lines l ON l.order_id=o.id JOIN products p ON p.id=l.product_id
-    JOIN allocations a ON a.order_line_id=l.id JOIN employees e ON e.id=a.employee_id GROUP BY o.id,o.customer,o.order_date,o.total,p.name,e.id,e.first_name,e.last_name ORDER BY o.id DESC,p.name,e.id`;
-   return json(rows);
+   const [orders,employees,rows]=await Promise.all([
+    db.sql`SELECT id order_id,customer,order_date,total FROM orders ORDER BY id DESC`,
+    db.sql`SELECT id employee_id,first_name,last_name FROM employees WHERE active=TRUE ORDER BY id`,
+    db.sql`SELECT o.id order_id,l.product_id,p.name product,l.unit_price,
+      e.id employee_id,e.first_name,e.last_name,
+      SUM(a.quantity)::bigint quantity,SUM(a.revenue_share)::bigint revenue_share
+     FROM orders o JOIN order_lines l ON l.order_id=o.id JOIN products p ON p.id=l.product_id
+     JOIN allocations a ON a.order_line_id=l.id JOIN employees e ON e.id=a.employee_id
+     GROUP BY o.id,l.product_id,p.name,l.unit_price,e.id,e.first_name,e.last_name
+     ORDER BY o.id DESC,l.id,e.id`
+   ]);
+   return json({orders,employees,allocations:rows});
   }
   if(req.method==="POST" && action==="price"){
    const b=await req.json(),v=Number(b.unit_price);if(!(v>=0))return json({error:"Prix invalide."},400);
