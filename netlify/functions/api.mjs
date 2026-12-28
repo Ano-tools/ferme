@@ -173,7 +173,7 @@ export default async (req) => {
       SUM(a.quantity)::bigint quantity,SUM(a.revenue_share)::bigint revenue_share
      FROM orders o JOIN order_lines l ON l.order_id=o.id JOIN products p ON p.id=l.product_id
      JOIN allocations a ON a.order_line_id=l.id JOIN employees e ON e.id=a.employee_id
-     GROUP BY o.id,l.product_id,p.name,l.unit_price,e.id,e.first_name,e.last_name
+     GROUP BY o.id,l.id,l.product_id,p.name,l.unit_price,e.id,e.first_name,e.last_name
      ORDER BY o.id DESC,l.id,e.id`
    ]);
    return json({orders,employees,allocations:rows});
